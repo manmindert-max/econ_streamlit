@@ -9,8 +9,10 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, date
 import io
+from pathlib import Path
 from econ_engine import EconInputs
 from econ_engine import run_case
+from econ_engine import run_case_from_timeseries
 from econ_workbook import build_matching_workbook_bytes
 
 # ─────────────────────────────────────────────
@@ -21,6 +23,8 @@ st.set_page_config(
     page_icon="🛢️",
     layout="wide",
 )
+
+APP_BUILD = datetime.fromtimestamp(Path(__file__).stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
 
 # ─────────────────────────────────────────────
 # CUSTOM CSS
@@ -329,6 +333,22 @@ with st.sidebar:
     )
     st.markdown("---")
 
+    data_source = st.radio(
+        "Production input",
+        ["Decline model (Arps)", "Upload monthly time series"],
+        index=0,
+        help="Use Arps decline parameters, or upload an explicit monthly time series (year/month/oil/gas).",
+    )
+    ts_apply_el = st.checkbox("Apply economic limit cutoff (upload mode)", value=True)
+    ts_file = None
+    if data_source == "Upload monthly time series":
+        ts_file = st.file_uploader(
+            "Upload monthly series (CSV/XLSX)",
+            type=["csv", "xlsx"],
+            help="Required: year, month, oil_gross, gas_gross. Optional: oil_price, gas_price, water_gross.",
+        )
+    st.markdown("---")
+
     with st.expander("📋 Project Info", expanded=True):
         case_name   = st.text_input("Case Name",   "EXAMPLE")
         operator    = st.text_input("Operator",    "EXAMPLE OPERATOR")
@@ -473,7 +493,131 @@ inputs = EconInputs(
     max_life_yrs=int(max_life),
 )
 
-results = run_case(inputs)
+def _load_monthly_timeseries(uploaded_file) -> pd.DataFrame:
+    if uploaded_file is None:
+        return pd.DataFrame()
+
+    name = getattr(uploaded_file, "name", "").lower()
+    if name.endswith(".csv"):
+        raw = pd.read_csv(uploaded_file)
+    elif name.endswith(".xlsx") or name.endswith(".xls"):
+        raw = pd.read_excel(uploaded_file)
+    else:
+        raw = pd.read_csv(uploaded_file)
+
+    df = raw.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+    col_l = {c: c.lower() for c in df.columns}
+
+    def find_col(*aliases):
+        for a in aliases:
+            for c, lc in col_l.items():
+                if lc == a:
+                    return c
+        return None
+
+    date_col = find_col("date", "period")
+    if date_col and ("year" not in col_l.values() or "month" not in col_l.values()):
+        dt = pd.to_datetime(df[date_col], errors="coerce")
+        df["year"] = dt.dt.year
+        df["month"] = dt.dt.month
+
+    mapping = {
+        "year": ["year", "yr"],
+        "month": ["month", "mo", "mn"],
+        "oil_gross": ["oil_gross", "oil gross", "oil gross (bbl)", "oil (bbl)", "q_oil", "oil"],
+        "gas_gross": ["gas_gross", "gas gross", "gas gross (mcf)", "gas (mcf)", "q_gas", "gas"],
+        "water_gross": ["water_gross", "water gross", "water (bbl)", "water"],
+        "oil_price": ["oil_price", "oil price", "oil price ($/bbl)"],
+        "gas_price": ["gas_price", "gas price", "gas price ($/mcf)"],
+    }
+
+    ren = {}
+    for canon, aliases in mapping.items():
+        c = find_col(*aliases)
+        if c:
+            ren[c] = canon
+
+    df = df.rename(columns=ren)
+    required = ["year", "month", "oil_gross", "gas_gross"]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {', '.join(missing)}")
+
+    keep = [c for c in ["year", "month", "oil_gross", "gas_gross", "water_gross", "oil_price", "gas_price"] if c in df.columns]
+    df = df[keep].copy()
+    df["year"] = df["year"].astype(float).astype(int)
+    df["month"] = df["month"].astype(float).astype(int)
+    for c in ["oil_gross", "gas_gross", "water_gross", "oil_price", "gas_price"]:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=["year", "month", "oil_gross", "gas_gross"])
+    df = df[(df["month"] >= 1) & (df["month"] <= 12)].copy()
+    if df.empty:
+        raise ValueError("No valid rows after parsing. Check month values are 1–12 and numeric columns are not blank.")
+
+    # Ensure uniqueness of (year, month)
+    dup = df.duplicated(subset=["year", "month"], keep=False)
+    if dup.any():
+        samples = df.loc[dup, ["year", "month"]].head(10).values.tolist()
+        raise ValueError(f"Duplicate (year, month) rows found (showing up to 10): {samples}")
+
+    df = df.sort_values(["year", "month"]).reset_index(drop=True)
+
+    # Detect gaps (optional informational warning; economics can still run)
+    ym = (df["year"] * 12 + (df["month"] - 1)).astype(int).to_numpy()
+    if len(ym) > 1:
+        gaps = (ym[1:] - ym[:-1]) > 1
+        if gaps.any():
+            first_gap_at = int(df.index[1:][gaps][0])
+            y1 = int(df.loc[first_gap_at - 1, "year"])
+            m1 = int(df.loc[first_gap_at - 1, "month"])
+            y2 = int(df.loc[first_gap_at, "year"])
+            m2 = int(df.loc[first_gap_at, "month"])
+            st.warning(f"Time series has missing months between {y1}-{m1:02d} and {y2}-{m2:02d}.")
+    return df
+
+
+if data_source == "Upload monthly time series":
+    try:
+        df_ts = _load_monthly_timeseries(ts_file)
+    except Exception as e:
+        st.error(f"Failed to load time series: {e}")
+        df_ts = pd.DataFrame()
+
+    if df_ts.empty:
+        st.warning("Upload a monthly time series (CSV/XLSX) to run economics in upload mode.")
+        results = {
+            "monthly": [],
+            "shown_ann": pd.DataFrame(),
+            "rem_ann": pd.DataFrame(),
+            "all_ann": pd.DataFrame(),
+            "pw_profile": {},
+            "totals": {
+                "tot_oil_gross": 0.0,
+                "tot_gas_gross": 0.0,
+                "tot_oil_net": 0.0,
+                "tot_gas_net": 0.0,
+                "tot_rev": 0.0,
+                "tot_tax": 0.0,
+                "tot_cost": 0.0,
+                "tot_capex": 0.0,
+                "tot_cf": 0.0,
+                "tot_disc_cf": 0.0,
+            },
+            "capex_total": 0.0,
+            "payout_year": None,
+            "irr": None,
+            "roi_disc": 0.0,
+            "roi_undisc": 0.0,
+        }
+    else:
+        with st.expander("📄 Uploaded time series preview", expanded=False):
+            st.dataframe(df_ts.head(50), use_container_width=True, hide_index=True)
+        results = run_case_from_timeseries(inputs, df_ts, apply_econ_limit=ts_apply_el)
+else:
+    results = run_case(inputs)
+
 monthly = results["monthly"]
 shown_ann = results["shown_ann"]
 rem_ann = results["rem_ann"]
@@ -538,6 +682,54 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
+if scenario.startswith("1M CAPEX") and capex_total > 0 and not all_ann.empty:
+    irr_pct = float(results.get("irr") or 0.0) * 100.0
+    payout_year_simple = 0
+    cum_cf = all_ann["cf"].cumsum()
+    yrs = all_ann["year"].astype(int).tolist()
+    for y, c in zip(yrs, cum_cf.tolist()):
+        if float(c) >= 0.0:
+            payout_year_simple = int(y)
+            break
+    years_to_payout = max(0, payout_year_simple - int(start_date.year)) if payout_year_simple else 0
+
+    pw10_net = float(pw_profile.get(0.10, 0.0))  # $
+    pw10_op = pw10_net + float(capex_total)
+    moic_u = (float(tot_cf) + float(capex_total)) / float(capex_total)
+    moic_d_10 = pw10_op / float(capex_total)
+
+    st.markdown(
+        f"**Bottom line:** At ${capex_total/1_000_000:.0f}M CAPEX this well more than doubles capital "
+        f"undiscounted ({moic_u:.2f}x MOIC), pays out in {years_to_payout} years, and has an {irr_pct:.2f}% IRR "
+        f"— a viable project at any hurdle rate below ~{irr_pct:.2f}%. At the standard 10% engineering hurdle it "
+        f"falls just short by ${abs(pw10_net/1000.0):,.0f}K NPV."
+    )
+
+    st.markdown('<div class="section-header">ECON DASHBOARD (1M CAPEX)</div>', unsafe_allow_html=True)
+    k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
+    with k1:
+        st.metric("IRR", f"{irr_pct:.2f}%")
+    with k2:
+        st.metric("MOIC (undisc.)", f"{moic_u:.3f}x")
+    with k3:
+        st.metric("MOIC (disc. 10%)", f"{moic_d_10:.3f}x")
+    with k4:
+        st.metric("PW @ 10% (M$)", f"{pw10_net/1000.0:,.2f}")
+    with k5:
+        st.metric("Net CF (undisc., M$)", f"{tot_cf/1000.0:,.2f}")
+    with k6:
+        st.metric("Payout year", f"{payout_year_simple}")
+    with k7:
+        st.metric("Project life", f"{project_life_yrs:.1f} yrs")
+
+    v1, v2, v3 = st.columns(3)
+    with v1:
+        st.metric("Total oil", f"{tot_oil_gross/1000.0:,.2f} Mbbl")
+    with v2:
+        st.metric("Total gas", f"{tot_gas_gross/1000.0:,.2f} MMcf")
+    with v3:
+        st.metric("CAPEX", f"${capex_total:,.0f}")
+
 
 # ─────────────────────────────────────────────
 # CUMULATIVE SUMMARY BANNER
@@ -590,77 +782,137 @@ with c3:
     </div>
     """, unsafe_allow_html=True)
 
-
-# DASHBOARD (reference: econ_dashboard_1M.jsx)
-with st.expander("📊 Dashboard (reference: econ_dashboard_1M.jsx)", expanded=scenario.startswith("1M CAPEX")):
-    disc = float(disc_rate)
-    pw_net = float(pw_profile.get(disc, 0.0))  # $
-    pw_op = pw_net + float(capex_total)        # add back CAPEX -> operating CF only
-    irr = results.get("irr")
-    payout = results.get("payout_year")
-
-    op_cf_total = float(tot_cf) + float(capex_total)
-    moic_u = (op_cf_total / float(capex_total)) if capex_total > 0 else None
-    moic_d = (pw_op / float(capex_total)) if capex_total > 0 else None
-
-    k1, k2, k3, k4 = st.columns(4)
-    with k1:
-        st.metric("CAPEX ($)", f"{capex_total:,.0f}")
-    with k2:
-        st.metric("IRR (annual)", f"{(irr or 0.0)*100.0:.2f}%")
-    with k3:
-        st.metric("MOIC — Undiscounted", (f"{moic_u:.3f}x" if moic_u is not None else "N/A"))
-    with k4:
-        st.metric(f"MOIC — Discounted ({disc*100:.0f}%)", (f"{moic_d:.3f}x" if moic_d is not None else "N/A"))
-
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
-        st.metric(f"PW @ {disc*100:.0f}% (Net, M$)", f"{pw_net/1000.0:,.2f}")
-    with m2:
-        st.metric(f"PW @ {disc*100:.0f}% (Op CF, M$)", f"{pw_op/1000.0:,.2f}")
-    with m3:
-        payout_year_simple = 0
-        if not all_ann.empty:
-            cum_cf = all_ann["cf"].cumsum()
-            yrs = all_ann["year"].astype(int).tolist()
-            for y, c in zip(yrs, cum_cf.tolist()):
-                if float(c) >= 0.0:
-                    payout_year_simple = int(y)
-                    break
-        st.metric("Payout Year", f"{payout_year_simple}")
-    with m4:
-        st.metric("Project Life (years)", f"{project_life_yrs:.1f}")
-
-    pw_table = pd.DataFrame(
-        [
-            {
-                "Rate (%)": int(round(r * 100.0)),
-                "PW Net (M$)": pw_profile.get(r, 0.0) / 1000.0,
-                "PW Op.CF (M$)": (pw_profile.get(r, 0.0) + capex_total) / 1000.0,
-            }
-            for r in pw_rates
-        ]
-    )
-
-    c_pw, c_cum = st.columns(2)
-    with c_pw:
-        st.subheader("Present Worth Profile")
-        st.line_chart(pw_table.set_index("Rate (%)")[["PW Net (M$)", "PW Op.CF (M$)"]])
-        st.dataframe(pw_table, use_container_width=True, hide_index=True)
-    with c_cum:
-        st.subheader("Cumulative Discounted CF (Monthly)")
-        if monthly:
-            df_m = pd.DataFrame(monthly)
-            df_m["cum_disc_cf_m$"] = df_m["disc_cf"].cumsum() / 1000.0
-            df_m["period"] = df_m["year"].astype(str) + "-" + df_m["month"].astype(int).astype(str).str.zfill(2)
-            st.line_chart(df_m.set_index("period")[["cum_disc_cf_m$"]])
-        else:
-            st.caption("No monthly rows to chart.")
-
-
 # ─────────────────────────────────────────────
 # ANNUAL ECONOMIC PROJECTION TABLE
 # ─────────────────────────────────────────────
+with st.expander("✅ Reference validation (repo workbooks)", expanded=False):
+    try:
+        import openpyxl  # type: ignore
+    except Exception as e:
+        st.error(f"openpyxl is required for validation: {e}")
+        openpyxl = None
+
+    if openpyxl is not None:
+        cval1, cval2 = st.columns(2)
+        with cval1:
+            if st.button("Validate Economic_Projection_EXAMPLE.xlsx", use_container_width=True):
+                wb = openpyxl.load_workbook("Economic_Projection_EXAMPLE.xlsx", data_only=True)
+                ws_a = wb["Assumptions"]
+                assm = {}
+                for r in range(1, ws_a.max_row + 1):
+                    k = ws_a.cell(r, 1).value
+                    v = ws_a.cell(r, 2).value
+                    if isinstance(k, str) and v is not None and k.strip():
+                        assm[k.strip()] = v
+
+                chk_inputs = EconInputs(
+                    qi_oil=float(assm["Initial Oil Rate (bbl/mo)"]),
+                    qi_gas=float(assm["Initial Gas Rate (Mcf/mo)"]),
+                    di_oil_eff_pct=float(assm["Oil Annual Decline (% eff)"]),
+                    di_gas_eff_pct=float(assm["Gas Annual Decline (% eff)"]),
+                    b_oil=float(assm["Hyperbolic b — Oil"]),
+                    b_gas=float(assm["Hyperbolic b — Gas"]),
+                    el_oil=float(assm["Economic Limit — Oil (bbl/mo)"]),
+                    WI=float(assm["Working Interest"]),
+                    NRI=float(assm["Net Revenue Interest"]),
+                    oil_price_init=float(assm["Oil Price ($/bbl)"]),
+                    oil_esc_pct=float(assm["Oil Price Escalator (%/yr)"]),
+                    gas_price_init=float(assm["Gas Price ($/Mcf)"]),
+                    gas_esc_pct=float(assm["Gas Price Escalator (%/yr)"]),
+                    fixed_loe=float(assm["Fixed LOE ($/mo)"]),
+                    var_oil=float(assm["Variable Oil Cost ($/bbl)"]),
+                    var_gas=float(assm["Variable Gas Cost ($/Mcf)"]),
+                    oil_sev_pct=float(assm["Oil Severance Tax (%)"]),
+                    gas_sev_pct=float(assm["Gas Severance Tax (%)"]),
+                    adval_pct=float(assm["Ad Valorem Tax (% rev)"]),
+                    disc_rate_pct=float(assm["Discount Rate (%)"]),
+                    show_years=15,
+                    max_life_yrs=60,
+                )
+                chk = run_case(chk_inputs)
+
+                ws_eco = wb["Economic Projection"]
+                max_abs = 0.0
+                for rr in range(14, 19):
+                    year = ws_eco.cell(rr, 1).value
+                    if year is None:
+                        continue
+                    app_row = chk["all_ann"][chk["all_ann"]["year"] == int(year)].iloc[0]
+                    expected = {
+                        "oil_gross": ws_eco.cell(rr, 2).value * 1000.0,
+                        "gas_gross": ws_eco.cell(rr, 3).value * 1000.0,
+                        "oil_net": ws_eco.cell(rr, 4).value * 1000.0,
+                        "gas_net": ws_eco.cell(rr, 5).value * 1000.0,
+                        "total_rev": ws_eco.cell(rr, 8).value * 1000.0,
+                        "total_cost": ws_eco.cell(rr, 10).value * 1000.0,
+                        "total_tax": ws_eco.cell(rr, 11).value * 1000.0,
+                        "cf": ws_eco.cell(rr, 13).value * 1000.0,
+                        "cum_disc_cf": ws_eco.cell(rr, 14).value * 1000.0,
+                    }
+                    for k, exp in expected.items():
+                        max_abs = max(max_abs, abs(float(app_row[k]) - float(exp)))
+
+                st.success(f"Max abs difference (dollars): {max_abs:,.4f}")
+
+        with cval2:
+            if st.button("Validate Econ_Formula_Model_1M_CAPEX.xlsx", use_container_width=True):
+                wb = openpyxl.load_workbook("Econ_Formula_Model_1M_CAPEX.xlsx", data_only=True)
+                ws_i = wb["Inputs"]
+                ws_e = wb["Economics"]
+
+                qi_oil = float(ws_i["B4"].value)
+                gor = float(ws_i["B7"].value)
+                capex = float(ws_i["B32"].value)
+                sy = int(ws_i["B33"].value)
+                sm = int(ws_i["B34"].value)
+
+                chk_inputs = EconInputs(
+                    start_date=date(sy, sm, 1),
+                    show_years=15,
+                    qi_oil=qi_oil,
+                    di_oil_eff_pct=float(ws_i["B5"].value),
+                    b_oil=float(ws_i["B6"].value),
+                    qi_gas=qi_oil * gor,
+                    di_gas_eff_pct=float(ws_i["B9"].value),
+                    b_gas=float(ws_i["B10"].value),
+                    el_oil=float(ws_i["B11"].value),
+                    WI=float(ws_i["B14"].value),
+                    NRI=float(ws_i["B15"].value),
+                    oil_price_init=float(ws_i["B17"].value),
+                    gas_price_init=float(ws_i["B18"].value),
+                    oil_esc_pct=float(ws_i["B19"].value),
+                    gas_esc_pct=float(ws_i["B20"].value),
+                    fixed_loe=float(ws_i["B22"].value),
+                    var_oil=float(ws_i["B23"].value),
+                    var_gas=float(ws_i["B24"].value),
+                    loe_esc_pct=float(ws_i["B25"].value),
+                    oil_sev_pct=float(ws_i["B27"].value),
+                    gas_sev_pct=float(ws_i["B28"].value),
+                    adval_pct=float(ws_i["B29"].value),
+                    disc_rate_pct=float(ws_i["B31"].value),
+                    capex_list=((sy, sm, capex),),
+                    max_life_yrs=50,
+                )
+
+                chk = run_case(chk_inputs)
+                disc = chk_inputs.disc_rate_pct / 100.0
+                pw_net_m = float(chk["pw_profile"].get(disc, 0.0)) / 1000.0
+                pw_op_m = (float(chk["pw_profile"].get(disc, 0.0)) + capex) / 1000.0
+
+                expected_pw_op_m = float(ws_e["B23"].value)
+                expected_pw_net_m = float(ws_e["B24"].value)
+                expected_irr = float(ws_e["B28"].value)
+
+                st.write(
+                    pd.DataFrame(
+                        [
+                            {"Metric": "PW op (M$)", "Expected": expected_pw_op_m, "Got": pw_op_m, "AbsDiff": abs(pw_op_m - expected_pw_op_m)},
+                            {"Metric": "PW net (M$)", "Expected": expected_pw_net_m, "Got": pw_net_m, "AbsDiff": abs(pw_net_m - expected_pw_net_m)},
+                            {"Metric": "IRR", "Expected": expected_irr, "Got": float(chk["irr"] or 0.0), "AbsDiff": abs(float(chk["irr"] or 0.0) - expected_irr)},
+                        ]
+                    )
+                )
+
 st.markdown('<div class="section-header">ANNUAL ECONOMIC PROJECTION (M$ = Thousands of Dollars)</div>',
             unsafe_allow_html=True)
 
@@ -792,7 +1044,8 @@ table_html += (
 )
 
 table_html += "</tbody></table>"
-st.markdown(table_html, unsafe_allow_html=True)
+with st.expander("📄 Annual Table (inline)", expanded=False):
+    st.markdown(table_html, unsafe_allow_html=True)
 
 
 # ─────────────────────────────────────────────
@@ -870,8 +1123,32 @@ st.markdown('<div class="section-header">PRODUCTION & CASHFLOW CHARTS</div>',
 
 import json
 
-tab_prod, tab_rev, tab_cf, tab_pw = st.tabs([
-    "📉 Production Decline", "💰 Annual Revenue", "📊 Cashflow", "📈 PW Sensitivity"
+if scenario.startswith("1M CAPEX") and capex_total > 0:
+    irr_pct = float(results.get("irr") or 0.0) * 100.0
+    op_cf_total = float(tot_cf) + float(capex_total)
+    moic_u = op_cf_total / float(capex_total)
+
+    payout_year_simple = 0
+    if not all_ann.empty:
+        cum_cf = all_ann["cf"].cumsum()
+        yrs = all_ann["year"].astype(int).tolist()
+        for y, c in zip(yrs, cum_cf.tolist()):
+            if float(c) >= 0.0:
+                payout_year_simple = int(y)
+                break
+    years_to_payout = max(0, payout_year_simple - int(start_date.year)) if payout_year_simple else 0
+
+    npv10_m = float(pw_profile.get(0.10, 0.0)) / 1000.0  # M$ (thousands of dollars)
+    npv10_k = int(round(npv10_m))
+    st.markdown(
+        f"**Bottom line:** At ${capex_total/1_000_000:.0f}M CAPEX this well more than doubles capital "
+        f"undiscounted ({moic_u:.2f}x MOIC), pays out in {years_to_payout} years, and has an {irr_pct:.2f}% IRR "
+        f"— a viable project at any hurdle rate below ~{irr_pct:.2f}%. At the standard 10% engineering hurdle it "
+        f"falls just short by ${abs(npv10_k):,}K NPV."
+    )
+
+tab_prod, tab_econ, tab_cf, tab_pw, tab_annual = st.tabs([
+    "📉 Production declines", "💰 Economics", "📊 Cash Flow", "📈 PW Profile", "📄 Annual Table"
 ])
 
 if all_ann is not None and not all_ann.empty:
@@ -900,8 +1177,8 @@ if all_ann is not None and not all_ann.empty:
                 df_g.columns = ["Gas (Mcf/mo)"]
                 st.line_chart(df_g)
 
-    with tab_rev:
-        st.markdown("**Annual Revenue vs. Costs & Taxes (M$)**")
+    with tab_econ:
+        st.markdown("**Annual revenue vs. costs & taxes (M$)**")
         plot_df = all_ann[["year","total_rev","total_cost","total_tax"]].copy()
         plot_df["total_rev"]  /= 1000
         plot_df["total_cost"] /= 1000
@@ -920,12 +1197,16 @@ if all_ann is not None and not all_ann.empty:
         st.line_chart(plot_cf)
 
     with tab_pw:
-        st.markdown("**Present Worth vs. Discount Rate (M$)**")
+        st.markdown("**Present worth vs. discount rate (M$)**")
         pw_df = pd.DataFrame(
             [(r * 100, v / 1000) for r, v in sorted(pw_profile.items())],
             columns=["Discount Rate (%)", "PW (M$)"]
         ).set_index("Discount Rate (%)")
         st.line_chart(pw_df)
+
+    with tab_annual:
+        st.markdown("**TRC-style annual table**")
+        st.markdown(table_html, unsafe_allow_html=True)
 
 
 # ─────────────────────────────────────────────
@@ -1009,7 +1290,45 @@ st.markdown('<div class="section-header">EXPORT</div>', unsafe_allow_html=True)
 
 if not all_ann.empty:
     # Export annual CSV
-    export_df = all_ann.copy()
+    export_cols = [
+        "year",
+        "oil_gross",
+        "gas_gross",
+        "oil_net",
+        "gas_net",
+        "oil_price",
+        "gas_price",
+        "total_rev",
+        "total_cost",
+        "total_tax",
+        "capex",
+        "cf",
+        "disc_cf",
+        "cum_disc_cf",
+    ]
+
+    export_df = shown_ann[export_cols].copy() if not shown_ann.empty else all_ann[export_cols].head(0).copy()
+
+    if not rem_ann.empty:
+        rem = rem_ann.sum(numeric_only=True).to_dict()
+        rem_row = {c: rem.get(c, 0.0) for c in export_cols}
+        rem_row["year"] = "Rem."
+        rem_row["oil_price"] = float(all_ann["oil_price"].iloc[-1])
+        rem_row["gas_price"] = float(all_ann["gas_price"].iloc[-1])
+        rem_row["cum_disc_cf"] = float(all_ann["cum_disc_cf"].iloc[-1])
+        export_df = pd.concat([export_df, pd.DataFrame([rem_row])], ignore_index=True)
+
+    total = all_ann.sum(numeric_only=True).to_dict()
+    total_row = {c: total.get(c, 0.0) for c in export_cols}
+    total_row["year"] = f"Total {project_life_yrs:.1f}"
+    total_row["oil_price"] = float(all_ann["oil_price"].iloc[0])
+    total_row["gas_price"] = float(all_ann["gas_price"].iloc[0])
+    total_row["cum_disc_cf"] = float(all_ann["cum_disc_cf"].iloc[-1])
+    export_df = pd.concat([export_df, pd.DataFrame([total_row])], ignore_index=True)
+
+    for c in [c for c in export_cols if c != "year"]:
+        export_df[c] = export_df[c].astype(float)
+
     export_df["oil_gross"] /= 1000;  export_df["gas_gross"] /= 1000
     export_df["oil_net"]   /= 1000;  export_df["gas_net"]   /= 1000
     export_df["total_rev"] /= 1000;  export_df["total_cost"] /= 1000

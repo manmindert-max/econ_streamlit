@@ -9,6 +9,25 @@ pip install -r requirements.txt
 streamlit run streamlit_app.py
 ```
 
+PowerShell helper (Windows):
+
+```powershell
+.\scripts\run_local.ps1
+```
+
+## Upload monthly time series (CSV/XLSX)
+
+In the app sidebar set **Production input** to **Upload monthly time series**.
+
+Required columns:
+- `year`, `month`, `oil_gross`, `gas_gross`
+
+Optional columns:
+- `water_gross`, `oil_price`, `gas_price`
+
+Template:
+- `templates/monthly_timeseries_template.csv`
+
 ## Generate the matching workbook (XLSX)
 
 ```bash
@@ -36,4 +55,10 @@ python generate_matching_workbook.py
 ```bash
 python validate_against_example.py
 python validate_against_1m_capex_model.py
+```
+
+PowerShell helper:
+
+```powershell
+.\scripts\checks.ps1
 ```
